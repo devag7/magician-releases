@@ -45,6 +45,34 @@ jobs:
           if ($r.title -ne 'My files') { throw "Title was '$($r.title)', not 'My files'." }
           foreach ($k in $r.check.PSObject.Properties) { if ($k.Value -ne 'function') { throw "Check $($k.Name) = $($k.Value)" } }
           if (-not $r.packaged) { throw 'Not a packaged app.' }
+      - name: Notifications reach Windows (switch on), none when off, and the update-ready one
+        run: |
+          # D-260: the installed app, minimised, sends its real notices (not the test recorder) and writes down what
+          # Windows said of each; the Start menu shortcut must carry the app id the app sets for its notices
+          Get-StartApps | Where-Object { $_.Name -like 'Magician*' } | Format-Table Name, AppID
+          $id = (Get-StartApps | Where-Object { $_.Name -eq 'Magician' } | Select-Object -First 1).AppID
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\magician\Magician.exe'
+          $data = Join-Path $env:RUNNER_TEMP 'notify-data'
+          $file = Join-Path $env:RUNNER_TEMP 'notify.json'
+          $env:MAGICIAN_TEST = '1'; $env:MAGICIAN_SMOKE = $file; $env:MAGICIAN_SMOKE_NOTIFY = '1'; $env:MAGICIAN_USER_DATA = $data
+          $p = Start-Process -FilePath $app -PassThru
+          if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; throw 'The app did not finish in 180 s.' }
+          if (-not (Test-Path $file)) { throw "The app left ($($p.ExitCode)) without writing its result." }
+          $r = Get-Content $file -Raw | ConvertFrom-Json
+          $r.notify | ConvertTo-Json -Depth 5
+          "App id: $($r.appId); Start menu shortcut: $id"
+          if (-not $r.appId -or $id -ne $r.appId) { throw "The Start menu shortcut's app id ($id) is not the app's ($($r.appId))." }
+          $log = Join-Path $data 'logs\magician.log'
+          if (Test-Path $log) { Select-String -Path $log -Pattern 'system notice' | ForEach-Object { $_.Line } }
+          if ($r.notify.failed) { throw "The notice test failed: $($r.notify.failed)" }
+          if (-not $r.notify.away) { throw 'A minimised window did not count as away.' }
+          if (-not $r.notify.on) { throw 'No Windows notification with Notifications on.' }
+          if ($r.notify.off) { throw 'A Windows notification with Notifications off.' }
+          if (-not $r.notify.update) { throw 'No update-ready notification with its Restart to Update button.' }
+          $shown = @($r.notify.events | Where-Object { $_.ev -eq 'show' }).Count
+          $failed = @($r.notify.events | Where-Object { $_.ev -eq 'failed' })
+          "Shown by Windows: $shown; refused: $($failed.Count)"
+          $failed | ForEach-Object { "refused: $($_.tag) $($_.why)" }
       - name: Stays up for 30 seconds
         run: |
           $app = Join-Path $env:LOCALAPPDATA 'Programs\magician\Magician.exe'
