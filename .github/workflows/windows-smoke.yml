@@ -1,0 +1,71 @@
+# Installs a Magician installer from a release of this repository (a draft is fine) on a clean Windows machine,
+# checks that it starts and reaches My files, that it stays up, and that it uninstalls. No source code is used.
+name: Windows smoke test
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag that holds Magician-Setup-<version>.exe (draft releases work)
+        required: true
+permissions:
+  contents: write # drafts are only visible with write access
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download the installer
+        run: |
+          gh release download "$env:TAG" -R "$env:GITHUB_REPOSITORY" -p "Magician-Setup-*.exe" -D dl
+          Get-ChildItem dl | Format-Table Name, Length
+      - name: Install silently
+        run: |
+          $exe = (Get-ChildItem dl\Magician-Setup-*.exe | Select-Object -First 1).FullName
+          Start-Process -FilePath $exe -ArgumentList '/S' -Wait
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\magician\Magician.exe'
+          if (-not (Test-Path $app)) { throw "Not installed at $app" }
+          "Installed: $app, version $((Get-Item $app).VersionInfo.ProductVersion)"
+      - name: Starts and reaches My files
+        run: |
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\magician\Magician.exe'
+          $data = Join-Path $env:RUNNER_TEMP 'smoke-data'
+          $file = Join-Path $env:RUNNER_TEMP 'smoke.json'
+          $env:MAGICIAN_TEST = '1'; $env:MAGICIAN_SMOKE = $file; $env:MAGICIAN_USER_DATA = $data
+          $p = Start-Process -FilePath $app -PassThru
+          if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; throw 'The app did not become ready in 120 s.' }
+          if (-not (Test-Path $file)) { throw "The app left ($($p.ExitCode)) without becoming ready." }
+          $r = Get-Content $file -Raw | ConvertFrom-Json
+          $r | ConvertTo-Json -Depth 4
+          if ($r.title -ne 'My files') { throw "Title was '$($r.title)', not 'My files'." }
+          foreach ($k in $r.check.PSObject.Properties) { if ($k.Value -ne 'function') { throw "Check $($k.Name) = $($k.Value)" } }
+          if (-not $r.packaged) { throw 'Not a packaged app.' }
+      - name: Stays up for 30 seconds
+        run: |
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\magician\Magician.exe'
+          $data = Join-Path $env:RUNNER_TEMP 'run-data'
+          $env:MAGICIAN_TEST = '1'; $env:MAGICIAN_USER_DATA = $data
+          $p = Start-Process -FilePath $app -PassThru
+          Start-Sleep -Seconds 30
+          if ($p.HasExited) { throw "The app quit after starting (exit $($p.ExitCode))." }
+          Get-Process -Name Magician -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep -Seconds 2
+          $log = Join-Path $data 'logs\magician.log'
+          if (Test-Path $log) {
+            $bad = Select-String -Path $log -Pattern 'uncaught|unhandled|fatal|crash' -CaseSensitive:$false
+            Select-String -Path $log -Pattern ' error ' | Select-Object -First 20 | ForEach-Object { $_.Line }
+            if ($bad) { $bad | ForEach-Object { $_.Line }; throw 'The log has an uncaught error or a crash.' }
+          } else { 'No log file.' }
+      - name: Uninstalls
+        run: |
+          $un = Join-Path $env:LOCALAPPDATA 'Programs\magician\Uninstall Magician.exe'
+          if (-not (Test-Path $un)) { throw "No uninstaller at $un" }
+          Start-Process -FilePath $un -ArgumentList '/S' -Wait
+          Start-Sleep -Seconds 5
+          if (Test-Path (Join-Path $env:LOCALAPPDATA 'Programs\magician\Magician.exe')) { throw 'Still installed after uninstall.' }
+          'Uninstalled.'
